@@ -1,6 +1,5 @@
 import { NextResponse, NextRequest } from 'next/server';
 
-// We must support POST and OPTIONS if Shein attempts to POST data 
 export async function GET(request: NextRequest) {
   return handleProxy(request);
 }
@@ -9,11 +8,16 @@ export async function POST(request: NextRequest) {
   return handleProxy(request);
 }
 
+export async function PUT(request: NextRequest) {
+  return handleProxy(request);
+}
+
 export async function OPTIONS(request: NextRequest) {
   const headers = new Headers();
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   headers.set('Access-Control-Allow-Headers', '*');
+  headers.set('Access-Control-Allow-Credentials', 'true');
   return new NextResponse('OK', { status: 200, headers });
 }
 
@@ -25,7 +29,6 @@ async function handleProxy(request: NextRequest) {
     return new NextResponse('Missing URL', { status: 400 });
   }
 
-  // Ensure valid URL
   if (!targetUrl.startsWith('http')) {
     targetUrl = 'https://' + targetUrl;
   }
@@ -34,23 +37,36 @@ async function handleProxy(request: NextRequest) {
     const sbnOrigin = request.nextUrl.origin;
     const targetOrigin = new URL(targetUrl).origin;
 
-    // Optional: Extract body if POST
+    // 1. Forward Front-end Cookies and Signatures to Backend
+    const proxyHeaders = new Headers();
+    request.headers.forEach((value, key) => {
+      const k = key.toLowerCase();
+      // Drop SBN-specific network headers, keep cookies and auth signatures
+      if (!['host', 'connection', 'origin', 'referer', 'sec-fetch-dest', 'sec-fetch-mode', 'sec-fetch-site'].includes(k)) {
+        proxyHeaders.set(key, value);
+      }
+    });
+
+    // Stealth Overrides
+    proxyHeaders.set('Origin', targetOrigin);
+    proxyHeaders.set('Referer', targetOrigin + '/');
+    if (!proxyHeaders.has('user-agent')) {
+      proxyHeaders.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+    }
+
     let body = undefined;
-    if (request.method === 'POST') {
+    if (['POST', 'PUT', 'PATCH'].includes(request.method)) {
       body = await request.text();
     }
 
     const res = await fetch(targetUrl, {
       method: request.method === 'OPTIONS' ? 'GET' : request.method,
       body: body || undefined,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/json,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-        'Accept-Language': 'ar,en-US;q=0.7,en;q=0.3',
-      },
+      headers: proxyHeaders,
+      redirect: 'manual' // Prevent auto-redirect to capture cookies
     });
 
-    // Strip upstream blocking headers globally!
+    // 2. Intercept and Sanitize Backend Response Headers
     const headers = new Headers(res.headers);
     headers.delete('x-frame-options');
     headers.delete('content-security-policy');
@@ -61,14 +77,25 @@ async function handleProxy(request: NextRequest) {
     headers.delete('content-encoding');
     headers.delete('content-length');
 
-    // Force allow CORS globally for OUR iframe and scripts
+    // CORS for our browser
     headers.set('Access-Control-Allow-Origin', '*');
-    headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
     headers.set('Access-Control-Allow-Headers', '*');
+
+    // 3. Cookie Domain Rewriting: Ensure Shein backend cookies stick to SBN frontend!
+    headers.delete('set-cookie');
+    const setCookies = res.headers.getSetCookie();
+    if (setCookies && setCookies.length > 0) {
+      for (let cookie of setCookies) {
+         // Strip the explicit shein.com domain so it defaults to mansah-store.vercel.app
+         cookie = cookie.replace(/Domain=[^;]+;?\s*/gi, '');
+         // Secure cookies might fail on localhost, but in vercel PROD they work.
+         headers.append('Set-Cookie', cookie);
+      }
+    }
 
     const contentType = headers.get('content-type') || '';
 
-    // If it's HTML, we inject our stealth bridge logic
     if (contentType.includes('text/html')) {
       let html = await res.text();
 
@@ -108,8 +135,9 @@ async function handleProxy(request: NextRequest) {
            btn.id = 'sbn-floating-btn';
            btn.innerText = '🛒 اشترِ الآن عبر SBN';
            btn.onclick = () => {
-             // We drop the iframe and send the exact URL to the parent window Checkout flow
-             window.parent.postMessage({ type: 'SBN_CHECKOUT', url: window.location.href || '${targetUrl}' }, '*');
+             const finalUrl = window.location.href.includes('/api/bridge') ? 
+               new URLSearchParams(window.location.search).get('url') : window.location.href;
+             window.parent.postMessage({ type: 'SBN_CHECKOUT', url: finalUrl || '${targetUrl}' }, '*');
            };
            document.body.appendChild(btn);
 
@@ -125,10 +153,13 @@ async function handleProxy(request: NextRequest) {
              });
            }, 1500);
 
-           // 3. Hijack React Router / Vue Router SPA Navigation
+           // 3. Hijack SPA Navigation 
            const handleProxyNav = (url) => {
              if (url && !url.includes('javascript:') && !url.startsWith('#')) {
-               const absoluteUrl = new URL(url, '${targetOrigin}').href;
+               let absoluteUrl;
+               try {
+                   absoluteUrl = new URL(url, '${targetOrigin}').href;
+               } catch(e) { return; }
                window.location.href = '${sbnOrigin}/api/bridge?url=' + encodeURIComponent(absoluteUrl);
              }
            };
@@ -145,7 +176,6 @@ async function handleProxy(request: NextRequest) {
              return originalReplace.apply(this, arguments);
            };
 
-           // 4. Fallback Intercept <a> clicks
            document.body.addEventListener('click', (e) => {
              const a = e.target.closest('a');
              if (a && a.href) {
@@ -154,7 +184,7 @@ async function handleProxy(request: NextRequest) {
              }
            });
 
-           // 5. Native Fetch/XHR Interceptor to route internal APIs through SBN
+           // 4. Native Fetch/XHR Interceptor (Tunnels auth/api precisely through SBN)
            const SBN_PROXY = '${sbnOrigin}/api/bridge?url=';
            
            const originalFetch = window.fetch;
@@ -163,12 +193,12 @@ async function handleProxy(request: NextRequest) {
                let url = args[0];
                if (typeof url === 'string' && !url.includes('/api/bridge')) {
                  const absoluteUrl = new URL(url, '${targetOrigin}').href;
-                 if (absoluteUrl.includes('shein.com')) {
+                 if (absoluteUrl.includes('shein') || absoluteUrl.includes('amazon')) {
                    args[0] = SBN_PROXY + encodeURIComponent(absoluteUrl);
                  }
                } else if (url instanceof Request) {
                  const absoluteUrl = new URL(url.url, '${targetOrigin}').href;
-                 if (absoluteUrl.includes('shein.com')) {
+                 if (absoluteUrl.includes('shein') || absoluteUrl.includes('amazon')) {
                    args[0] = new Request(SBN_PROXY + encodeURIComponent(absoluteUrl), url);
                  }
                }
@@ -181,7 +211,7 @@ async function handleProxy(request: NextRequest) {
              try {
                if (typeof url === 'string' && !url.includes('/api/bridge')) {
                  const absoluteUrl = new URL(url, '${targetOrigin}').href;
-                 if (absoluteUrl.includes('shein.com')) {
+                 if (absoluteUrl.includes('shein') || absoluteUrl.includes('amazon')) {
                    url = SBN_PROXY + encodeURIComponent(absoluteUrl);
                  }
                }
@@ -194,20 +224,23 @@ async function handleProxy(request: NextRequest) {
       
       html = html.replace('<head>', '<head>' + injection);
 
-      return new NextResponse(html, {
-        status: res.status,
-        headers: headers,
-      });
+      // Handle transparent redirects automatically via proxy
+      if ([301, 302, 307, 308].includes(res.status)) {
+        const redirectUrl = headers.get('location');
+        if (redirectUrl) {
+            const absoluteRedirect = new URL(redirectUrl, targetOrigin).href;
+            headers.set('location', \`\${sbnOrigin}/api/bridge?url=\${encodeURIComponent(absoluteRedirect)}\`);
+        }
+      }
+
+      return new NextResponse(html, { status: res.status, headers });
     }
 
-    // Pass JSON, Images, and other assets directly with the open CORS headers
+    // Direct proxy for JSON API/Assets
     const arrayBuffer = await res.arrayBuffer();
-    return new NextResponse(arrayBuffer, {
-      status: res.status,
-      headers: headers,
-    });
+    return new NextResponse(arrayBuffer, { status: res.status, headers });
     
   } catch (error) {
-    return new NextResponse('SBN Bridge Failed', { status: 500 });
+    return new NextResponse('SBN Titanium Bridge Failed', { status: 500 });
   }
 }
